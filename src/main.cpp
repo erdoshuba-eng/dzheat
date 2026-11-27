@@ -25,6 +25,10 @@ extern const char* ROOT_CA;
 unsigned long lastWiFiConnectTrial;
 WebServer webServer(80);
 unsigned long lastAlivePublished;
+#define MONITOR_PERIOD 5000UL // ms between two monitor server communication rounds
+#define MONITOR_BACKOFF_MIN 60000UL // ms to wait after the monitor server was unreachable
+#define MONITOR_BACKOFF_MAX 300000UL // the wait is doubled after each failure up to this
+unsigned long monitorInterval = MONITOR_PERIOD;
 
 bool canReadTemperature = false;
 // create a one wire instance to communicate with any OneWire device
@@ -417,9 +421,38 @@ void setupWebServer() {
 /**
  * Send a status message to the MQTT broker
  */
+/**
+ * Why the device (re)started, to detect restarts caused by power problems or interference
+ */
+const char* resetReason() {
+	switch (esp_reset_reason()) {
+		case ESP_RST_POWERON: return "power on";
+		case ESP_RST_EXT: return "external pin";
+		case ESP_RST_SW: return "software restart";
+		case ESP_RST_PANIC: return "panic";
+		case ESP_RST_INT_WDT: return "interrupt watchdog";
+		case ESP_RST_TASK_WDT: return "task watchdog";
+		case ESP_RST_WDT: return "other watchdog";
+		case ESP_RST_DEEPSLEEP: return "deep sleep";
+		case ESP_RST_BROWNOUT: return "brownout";
+		case ESP_RST_SDIO: return "SDIO";
+		default: return "unknown";
+	}
+}
+
+/**
+ * Time since the device started, e.g. "2d 03:15" (esp_timer does not overflow like millis)
+ */
+String uptime() {
+	uint64_t s = esp_timer_get_time() / 1000000ULL;
+	return String((uint32_t)(s / 86400)) + "d " + leadingZero((s / 3600) % 24) + ":" + leadingZero((s / 60) % 60);
+}
+
 void publishStatus() {
 	// send the heartbeat to the monitoring server
 	JsonDocument doc = heatCtrl.getState();
+	doc["data"]["resetReason"] = resetReason();
+	doc["data"]["uptime"] = uptime();
 
 	String url = String(MONITOR_URL) + "/api/device/" + deviceId + "/heartbeat";
 	httpPost(url, doc, {{"X-Device-ID", deviceId}});
@@ -431,7 +464,7 @@ void publishStatus() {
 /**
  * The commands are coming from the web ui
  */
-void procesDeviceCommand(TDevice &device) {
+void processDeviceCommand(TDevice &device) {
 	String url = String(MONITOR_URL) + "/api/device/" + device._deviceId + "/command/next";
 	String response = httpGet(url, {{"X-Device-ID", deviceId}});
 	if (response == "") { return; }
@@ -459,58 +492,58 @@ void procesDeviceCommand(TDevice &device) {
  */
 void processCommands() {
   handleUDPRequests();
-	procesDeviceCommand(heatCtrl);
+	processDeviceCommand(heatCtrl);
 }
 
+/**
+ * Talk to the monitor server. While it is unreachable (e.g. no internet) the rounds are
+ * spaced out, so the failing requests do not keep blocking the thermostat's commands.
+ */
 void doCommunication() {
-	if (millis() - lastAlivePublished < 5 * 1000) { return; }
+	if (millis() - lastAlivePublished < monitorInterval) { return; }
 
+#ifdef DEBUG
+	unsigned long started = millis(); // the loop (and the web server) is blocked meanwhile
+#endif
 	processCommands();
-	publishStatus();
+	bool reachable = httpLastStatus() > 0;
+	if (reachable) {
+		webServer.handleClient(); // answer the thermostat between the monitor requests
+		publishStatus();
+		reachable = httpLastStatus() > 0;
+	}
+	if (reachable) {
+		monitorInterval = MONITOR_PERIOD;
+	} else {
+		// 1 min, then doubled up to 5 min
+		monitorInterval = monitorInterval < MONITOR_BACKOFF_MIN ? MONITOR_BACKOFF_MIN : min(monitorInterval * 2, MONITOR_BACKOFF_MAX);
+#ifdef DEBUG
+		Serial.println("monitor server unreachable, next try in " + String(monitorInterval / 1000) + " s");
+#endif
+	}
 	lastAlivePublished = millis();
+#ifdef DEBUG
+	Serial.printf("monitor communication: %lu ms\n", lastAlivePublished - started);
+#endif
 }
 
+/**
+ * Start a connection attempt and return immediately, so the loop (and the web server
+ * receiving the thermostat's commands) is not blocked. loop() retries if it did not succeed.
+ */
 void connectToWiFi() {
-  int i = 0;
   displayLoadingStep("connecting to WiFi");
 
-//#ifdef DEBUG
-//  Serial.print("WiFi status code: ");
-//  Serial.println(WiFi.status());
-//#endif
 //  WiFi.persistent(false);
-//  WiFi.setSleepMode(WIFI_NONE_SLEEP, 0);
   WiFi.mode(WIFI_STA); // mode station
   WiFi.setHostname(device);
-  WiFi.config(ipHeatCtrl, ipGateway, ipSubnet, IPAddress(8, 8, 8, 8));
+  // DNS: the router first, it answers locally even without internet (a lookup to an unreachable
+  // DNS server blocks the loop for up to 15 s); 8.8.8.8 only as a fallback
+  WiFi.config(ipHeatCtrl, ipGateway, ipSubnet, ipGateway, IPAddress(8, 8, 8, 8));
   WiFi.begin(SSID, password); // start connecting
-  while (WiFi.status() != WL_CONNECTED && i < 30) {
-    delay(500);
-    i++;
-#ifdef DEBUG
-    Serial.print(".");
-#endif
-  }
-#ifdef DEBUG
-  Serial.println();
-#endif
-  if (WiFi.isConnected()) {
-    WiFi.setHostname(device);
-//#ifdef DEBUG
-//    Serial.println();
-//    Serial.print("WiFi status code: ");
-//    Serial.println(WiFi.status());
-//#endif
-#ifdef DEBUG
-		Serial.println("connected to " + String(SSID) + "\nIP address is: " + WiFi.localIP().toString() + "\nstrength: " + String(WiFi.RSSI()));
-		if (!WiFi.getAutoReconnect()) { Serial.println("auto reconnect is not enabled"); }
-#endif
-  }
-  else {
-#ifdef DEBUG
-    Serial.println("no network");
-#endif
-  }
+  WiFi.setAutoReconnect(true);
+  // keep the radio awake: with modem sleep (the ESP32 default) incoming requests are delayed and broadcasts can be lost
+  WiFi.setSleep(false);
   lastWiFiConnectTrial = millis();
 }
 
@@ -633,6 +666,7 @@ void initDevices() {
   heatCtrl.tap2.setType(SE_TWO_STATE_TAP);
 	heatCtrl.tap2.identify("tap2switch", "csap2", "c82e1f6d-2dad-4ed3-868c-3f1d290cc99f");
   heatCtrl.tap2.loadConfig();
+  heatCtrl.initOutputs();
   heatCtrl.setHsState(HS_OFF);
 }
 

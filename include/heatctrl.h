@@ -25,6 +25,14 @@
 #define ERR_LOW 1
 #define ERR_HIGH 2
 
+// outputs requested by a heating system state
+struct HsOutputs {
+  bool taps; // false: M1 (hot water to the house), true: M2 (used only when the wood furnace is hot)
+  bool wfp;
+  bool wbp;
+  bool gf;
+};
+
 class THeatCtrl: public TDevice {
 protected:
   String _hsMode;
@@ -34,11 +42,15 @@ protected:
   uint8_t _errorLevel;
   bool _simulationRunning;
   uint8_t _simulationStep;
+  HsOutputs _outputs; // outputs requested by the current state, applied by applyOutputs()
+  bool _tapsMoving; // the taps are switching, the pumps and the gas furnace must wait
+  unsigned long _tapsMovedAt;
+  bool _gfStopping; // the gas furnace was switched off, its own pump may still circulate hot water
+  unsigned long _gfStoppedAt;
 
   void parseConfigData(JsonDocument &doc) override {};
   JsonDocument configData() override { JsonDocument doc; return doc; }
-  void M1();
-  void M2();
+  void applyOutputs();
 
 public:
   TGate wfp; // wood furnace water pump
@@ -49,12 +61,14 @@ public:
   THeatCtrl(String id, String name, String deviceId); // deviceId: UUID, registered in the monitor database
   virtual JsonDocument capabilities() override;
   virtual bool processCommand(JsonDocument &doc, String &response) override;
+  void initOutputs();
   void startSimulation();
   void stepSimulation();
   void manageSystem();
 
   JsonDocument getState() const;
   const char* stateHint(uint8_t state) const;
+  String switchingHint() const;
   uint8_t getHsState() const { return _hsState; }
   bool isHeatingTheHouse() const { return _heatingTheHouse; }
   uint8_t getErrorLevel() const { return _errorLevel; }

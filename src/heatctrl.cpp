@@ -11,6 +11,9 @@
 
 #define TDELTA 2 // +/- interval used as a buffer to control on/off at low temperatures
 #define RELAY_DELAY 200 // delay, in ms, between two relay operation
+#define TAP_SWITCH_TIME 60000UL // ms, time needed by the taps to switch completely between M1 and M2
+#define GF_OVERRUN_TIME 180000UL // ms, the gas furnace's pump keeps running after switch off (TODO: measure it)
+#define WF_MIN_TEMP 40 // the wood furnace is considered fired up (able to heat the buffer) above this
 
 const char* stateHints[] = {
   "alapállapot",
@@ -32,6 +35,11 @@ THeatCtrl::THeatCtrl(String id, String name, String deviceId/*, uint8_t pumpGPIO
   _errorLevel = 0;
   _simulationRunning = false;
   _simulationStep = 0;
+  _outputs = {false, false, false, false};
+  _tapsMoving = false;
+  _tapsMovedAt = 0;
+  _gfStopping = false;
+  _gfStoppedAt = 0;
 }
 
 JsonDocument THeatCtrl::getState() const {
@@ -39,7 +47,8 @@ JsonDocument THeatCtrl::getState() const {
 	doc["id"] = _deviceId;
 	doc["class"] = _type2;
   // doc["data"]["hsState"] = hsState;
-  doc["data"]["hsStateHint"] = stateHints[_hsState];
+  String hint = switchingHint();
+  doc["data"]["hsStateHint"] = hint == "" ? String(stateHints[_hsState]) : String(stateHints[_hsState]) + " (" + hint + ")";
   // doc["data"]["hsMode"] = hsMode;
   doc["data"]["heatingTheHouse"] = _heatingTheHouse;
   doc["data"]["errorLevelHint"] = errorHint();
@@ -64,6 +73,23 @@ const char* THeatCtrl::errorHint() const {
   switch (_errorLevel) {
     case ERR_LOW: return "Figyelmeztetés";
     case ERR_HIGH: return "Kritikus";
+  }
+  return "";
+}
+
+/**
+ * Describe what the current state change is waiting for (see applyOutputs), with the remaining time
+ *
+ * @returns {String} - empty if the outputs of the current state are applied
+ */
+String THeatCtrl::switchingHint() const {
+  unsigned long now = millis();
+  bool tapsToMove = tap1.getOpen() != _outputs.taps || tap2.getOpen() != _outputs.taps;
+  if (tapsToMove && _gfStopping && now - _gfStoppedAt < GF_OVERRUN_TIME) {
+    return "gáz kazán utókeringetés, " + String((GF_OVERRUN_TIME - (now - _gfStoppedAt)) / 1000 + 1) + " s";
+  }
+  if (_tapsMoving && now - _tapsMovedAt < TAP_SWITCH_TIME) {
+    return "csapok váltása, " + String((TAP_SWITCH_TIME - (now - _tapsMovedAt)) / 1000 + 1) + " s";
   }
   return "";
 }
@@ -155,20 +181,68 @@ bool THeatCtrl::processCommand(JsonDocument &doc, String &response) {
 	return false;
 }
 
+static unsigned long lastRelaySwitch = 0;
+
 /**
- * Put the 3-way taps into the default position
+ * Switch a relay, but at most one relay in RELAY_DELAY ms, without blocking the loop
+ *   (switching the relays at the same time was suspected to restart the device)
+ *
+ * @returns {bool} - true if the relay is already in the requested state, false if it was
+ *   switched now or it has to wait, the caller should try again in the next loop
  */
-void THeatCtrl::M1() {
-  tap1.setOpen(false); delay(RELAY_DELAY);
-  tap2.setOpen(false); delay(RELAY_DELAY);
+static bool switchGate(TGate &gate, bool open) {
+  if (gate.getOpen() == open) { return true; }
+  if (millis() - lastRelaySwitch < RELAY_DELAY) { return false; }
+  gate.setOpen(open);
+  lastRelaySwitch = millis();
+  return false;
 }
 
 /**
- * Put the 3-way taps into the other position
+ * Switch every relay off at startup: the gates start as closed, but their GPIO was not written yet
+ *   (the relays are active on LOW, so until then they are on)
  */
-void THeatCtrl::M2() {
-  tap1.setOpen(true); delay(RELAY_DELAY);
-  tap2.setOpen(true); delay(RELAY_DELAY);
+void THeatCtrl::initOutputs() {
+  TGate* gates[] = {&wfp, &wbp, &gf, &tap1, &tap2};
+  for (TGate* gate : gates) {
+    gate->setOpen(false, true);
+    delay(RELAY_DELAY); // blocking is acceptable in setup()
+  }
+  // the taps may have started to move meanwhile, the pumps and the gas furnace must wait for them
+  _tapsMoving = true;
+  _tapsMovedAt = millis();
+}
+
+/**
+ * Drive the relays towards the outputs requested by the current state, called in every loop.
+ * 1. what is not needed is stopped right away
+ * 2. the taps are moved, but only after the gas furnace's pump stopped circulating hot water
+ * 3. the pumps and the gas furnace are started only after the taps switched completely,
+ *    otherwise the water goes in the wrong direction (e.g. the gas furnace heats the buffer)
+ * The relays are switched one by one (see switchGate), so a step may take several loops.
+ */
+void THeatCtrl::applyOutputs() {
+  unsigned long now = millis();
+  if (!_outputs.wfp && !switchGate(wfp, false)) { return; }
+  if (!_outputs.wbp && !switchGate(wbp, false)) { return; }
+  if (!_outputs.gf && !switchGate(gf, false)) { return; }
+
+  if (_gfStopping && now - _gfStoppedAt >= GF_OVERRUN_TIME) { _gfStopping = false; }
+  if (tap1.getOpen() != _outputs.taps || tap2.getOpen() != _outputs.taps) {
+    if (_gfStopping) { return; }
+    _tapsMoving = true;
+    _tapsMovedAt = now; // the switching time is counted from the last tap relay switch
+    if (!switchGate(tap1, _outputs.taps)) { return; }
+    if (!switchGate(tap2, _outputs.taps)) { return; }
+  }
+
+  if (_tapsMoving) {
+    if (now - _tapsMovedAt < TAP_SWITCH_TIME) { return; }
+    _tapsMoving = false;
+  }
+  if (_outputs.wfp && !switchGate(wfp, true)) { return; }
+  if (_outputs.wbp && !switchGate(wbp, true)) { return; }
+  if (_outputs.gf && !switchGate(gf, true)) { return; }
 }
 
 /**
@@ -177,63 +251,36 @@ void THeatCtrl::M2() {
 void THeatCtrl::setHsState(uint8_t newState) {
   if (newState == _hsState) { return; }
   if (millis() - _lastStateChange < 500) { return; }
+  HsOutputs out = {false, false, false, false}; // HS_OFF: everything is stopped, taps in M1
   switch (newState) {
-  case HS_PAUSED:
-    // kind of switch off, keep taps position, but stop pumps and gas furnace
-    // different behavior based on the old state
-    switch (_hsState) {
+    case HS_PAUSED:
+      // kind of switch off, keep taps position, but stop pumps and gas furnace
+      out.taps = _outputs.taps;
+      break;
+    case HS_WOOD_HOUSE:
+      out.wfp = true;
+      break;
+    case HS_BUFFER_HOUSE:
+      out.taps = true;
+      out.wbp = true;
+      break;
     case HS_GAS_HOUSE:
-      gf.setOpen(false); // switch off heating from the gas furnace
+      out.gf = true;
       break;
-    case HS_WOOD_HOUSE: // switch off heating from the wood furnace
-      // if (heatingTheHouse && (T(iTWF) > TMin(iTWF) - TDELTA)) return;
-      wfp.setOpen(false);
+    case HS_WOOD_BUFFER:
+      out.taps = true;
+      out.wfp = true;
       break;
-    case HS_BUFFER_HOUSE: // switch off heating from the buffer
-      // if (heatingTheHouse && (T(iTBT) > TMin(iTBT) - TDELTA)) return;
-      wbp.setOpen(false);
+    default:
+      newState = HS_OFF;
       break;
-    case HS_WOOD_BUFFER: // switch off heating from the wood furnace
-      // if (T(iTWF) > (TMin(iTWF) - TDELTA) && T(iTWF) > T(iTBB)) return;
-      wfp.setOpen(false);
-      break;
-    }
-    break;
-  case HS_WOOD_HOUSE:
-    M1();
-    wfp.setOpen(true); delay(RELAY_DELAY);
-    wbp.setOpen(false); delay(RELAY_DELAY);
-    gf.setOpen(false);
-    break;
-  case HS_BUFFER_HOUSE:
-    M2();
-    wfp.setOpen(false); delay(RELAY_DELAY);
-    wbp.setOpen(true); delay(RELAY_DELAY);
-    gf.setOpen(false);
-    break;
-  case HS_GAS_HOUSE:
-    // if (hsState == HS_BUFFER_HOUSE && heatingTheHouse && (T(iTBT) > TMin(iTBT) - TDELTA)) return;
-    M1();
-    wfp.setOpen(false); delay(RELAY_DELAY);
-    wbp.setOpen(false); delay(RELAY_DELAY);
-    gf.setOpen(true);
-    break;
-  case HS_WOOD_BUFFER:
-    M2();
-    wfp.setOpen(true); delay(RELAY_DELAY);
-    wbp.setOpen(false); delay(RELAY_DELAY);
-    gf.setOpen(false);
-    break;
-  default: // HS_OFF
-    // close all gates
-    newState = HS_OFF;
-    wfp.setOpen(false);
-    wbp.setOpen(false);
-    gf.setOpen(false);
-    tap1.setOpen(false);
-    tap2.setOpen(false);
-    break;
   }
+  if (_outputs.gf && !out.gf) {
+    _gfStopping = true;
+    _gfStoppedAt = millis();
+  }
+  _outputs = out;
+  applyOutputs();
 
 #ifdef DEBUG
   Serial.println();
@@ -259,6 +306,7 @@ void THeatCtrl::setHsState(uint8_t newState) {
 }
 
 void THeatCtrl::manageSystem() {
+  applyOutputs(); // finish the switching started by the last state change
   if (_hsMode == "auto") { // automatic command mode
     if (_heatingTheHouse) {
       if (T(iTWF) > TMin(iTWF) + TDELTA) {
@@ -279,7 +327,9 @@ void THeatCtrl::manageSystem() {
         setHsState(HS_GAS_HOUSE); // heating from the gas furnace
       }
     } else {
-      if (T(iTWF) >= T(iTBB)) {
+      // hysteresis: start above WF_MIN_TEMP, stop only below WF_MIN_TEMP - TDELTA
+      float twfMin = _hsState == HS_WOOD_BUFFER ? WF_MIN_TEMP - TDELTA : WF_MIN_TEMP;
+      if (T(iTWF) > twfMin && T(iTWF) >= T(iTBB)) {
         // heating the water buffer from the wood furnace while it's temperature
         // is greater than the water buffer's temperature measured at the bottom (or middle)
         setHsState(HS_WOOD_BUFFER);
@@ -296,7 +346,7 @@ void THeatCtrl::manageSystem() {
       setHsState(HS_PAUSED);
     } else
     if (_hsState == HS_WOOD_BUFFER) {
-      if (T(iTWF) < TMin(iTWF) || T(iTWF) < T(iTBB)) {
+      if (T(iTWF) < WF_MIN_TEMP - TDELTA || T(iTWF) < T(iTBB)) {
         setHsState(HS_PAUSED);
       }
     }

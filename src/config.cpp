@@ -11,7 +11,8 @@
 const char* device = "dzheat";
 // const char* ver = "4.0.0"; // 2020-07-25
 // const char* ver = "5.0.0"; // 2024-09-30
-const char* ver = "6.0.0"; // 2026-01-25
+// const char* ver = "6.0.0"; // 2026-01-25
+const char* ver = "7.0.0"; // 2026-09-25
 
 const char* ROOT_CA = R"(-----BEGIN CERTIFICATE-----
 MIIFNTCCBB2gAwIBAgISBmaT5nKKZ1H3ArdlId/wMgZOMA0GCSqGSIb3DQEBCwUA

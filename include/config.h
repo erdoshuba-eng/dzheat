@@ -12,14 +12,14 @@
 
 #include <WiFi.h>
 
-#define DEBUG_
-#define ENYEM_
+#define DEBUG
+#define ENYEM
 #define USE_SSL
 
 #ifdef ENYEM
   // network
-  const IPAddress ipHeatCtrl(192, 168, 1, 13);
-  const IPAddress ipGateway(192, 168, 1, 1);
+  const IPAddress ipHeatCtrl(192, 168, 2, 19);
+  const IPAddress ipGateway(192, 168, 2, 1);
   const IPAddress ipSubnet(255, 255, 255, 0);
 
   // temperature sensors
